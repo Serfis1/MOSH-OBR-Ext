@@ -1,11 +1,11 @@
 {
   "name": "Character Sheets",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "manifest_version": 1,
   "action": {
     "title": "Character Sheets",
-    "icon": "/icon.svg",
-    "popover": "/index.html",
+    "icon": "https://serfis1.github.io/MOSH-OBR-Ext/icon.svg",
+    "popover": "https://serfis1.github.io/MOSH-OBR-Ext/index.html",
     "height": 640,
     "width": 420
   }
