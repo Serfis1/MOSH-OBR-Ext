@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Character Sheets</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}
+body{margin:0;font:13px system-ui,sans-serif;background:#111827;color:#e5e7eb;padding:10px}
+button,select,textarea{font:inherit;color:inherit;background:#1f2937;border:1px solid #374151;border-radius:6px;padding:6px 8px;cursor:pointer}
+button:hover{background:#374151}.row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;margin:12px 0 6px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:6px}.grid.three{grid-template-columns:repeat(3,1fr)}
+.stat{display:flex;flex-direction:column;align-items:center;padding:8px 4px}.stat b{font-size:22px}.stat small{color:#9ca3af;text-transform:uppercase;font-size:10px}
+.item{display:flex;gap:6px;align-items:center;justify-content:space-between;padding:4px 0;border-bottom:1px solid #1f2937}
+.item span{flex:1;min-width:0}.muted{color:#9ca3af;font-size:11px}
+.ok{color:#34d399}.bad{color:#f87171}.warn{color:#fbbf24}
+#tabs button{flex:1}#tabs .on{background:#065f46;border-color:#059669}
+.vit{background:#0b1220;border:1px solid #374151;border-radius:8px;padding:8px;text-align:center}
+.vit small{display:block;color:#9ca3af;text-transform:uppercase;font-size:10px;letter-spacing:.06em}
+.vit b{font-size:26px;line-height:1.2}.vit .bt{display:flex;gap:4px;justify-content:center;margin-top:4px}.vit .bt button{padding:3px 9px;font-weight:700}
+.vit.hot{border-color:#b91c1c}textarea{width:100%;min-height:54px;cursor:text;resize:vertical}
+#result{background:#0b1220;border:1px solid #374151;border-radius:6px;padding:8px;min-height:50px;margin:8px 0;font-size:14px}
+#chat{max-height:calc(100vh - 120px);overflow:auto;display:flex;flex-direction:column;gap:6px}
+.msg{background:#1f2937;border-radius:10px;padding:7px 10px}.msg .hd{font-size:10px;color:#9ca3af;margin-bottom:2px;display:flex;justify-content:space-between}
+</style></head><body>
+<div class="row"><select id="who" style="flex:1"></select><button id="imp">Import JSON</button><button id="del" title="Remove this character">Remove</button>
+<input id="file" type="file" accept=".json,application/json" hidden></div>
+<div id="tabs" class="row"></div>
+<div id="banner" class="muted"></div>
+<div id="sheet"></div>
+<script type="module">
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000;
+const $ = (id) => document.getElementById(id);
+function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
+
+// ---------- storage: Owlbear Rodeo room metadata, or localStorage when opened standalone ----------
+let OBR = null, store;
+try {
+  OBR = (await import("https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3/+esm")).default;
+  if (!OBR.isAvailable) OBR = null; else await new Promise((r) => OBR.onReady(r));
+} catch (e) { OBR = null; }
+if (OBR) {
+  store = { get: async () => (await OBR.room.getMetadata())[KEY] || {}, set: (v) => OBR.room.setMetadata({ [KEY]: v }), watch: (f) => OBR.room.onMetadataChange(f) };
+} else {
+  $("banner").textContent = "Standalone preview (not inside Owlbear Rodeo): data is saved in this browser only.";
+  store = { get: async () => JSON.parse(localStorage.getItem(KEY) || "{}"), set: async (v) => localStorage.setItem(KEY, JSON.stringify(v)), watch: () => {} };
+}
+let chars = await store.get(), current = localStorage.getItem(NS + "/current");
+async function save() {
+  if (JSON.stringify(chars).length > LIMIT) { alert("Room storage is nearly full (16 kB limit). Remove a character first."); chars = await store.get(); return false; }
+  await store.set(chars); return true;
+}
+
+// ---------- dice (Mothership 1e rules) ----------
+const rnd = (n) => Math.floor(crypto.getRandomValues(new Uint32Array(1))[0] / 2 ** 32 * n);
+function damage(expr) {
+  const m = /^(\d*)d(\d+)\s*([+-]\s*\d+)?/.exec(expr || ""); if (!m) return null;
+  const n = +(m[1] || 1), s = +m[2], dice = Array.from({ length: n }, () => (s === 100 ? rnd(100) : rnd(s) + 1));
+  return { dice, total: dice.reduce((a, b) => a + b, 0) + (m[3] ? +m[3].replace(/\s/g, "") : 0) };
+}
+
+// ---------- state ----------
+let mode = null, skill = { name: "", bonus: 0 }, tab = "sheet", unread = 0, last = null;
+const entries = JSON.parse(localStorage.getItem(NS + "/log") || "[]");
+function push(e) {
+  e.time = Date.now(); last = e; entries.push(e); if (entries.length > 50) entries.shift();
+  localStorage.setItem(NS + "/log", JSON.stringify(entries)); if (tab !== "log") unread++;
+}
+const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+function doCheck(c, label, base, kind) {
+  const target = base + skill.bonus, rolls = [rnd(100)]; if (mode) rolls.push(rnd(100));
+  const r = mode === "adv" ? Math.min(...rolls) : mode === "dis" ? Math.max(...rolls) : rolls[0];
+  const success = r === 0 || (r < target && r < 90), dbl = r % 11 === 0;
+  const crit = dbl ? (success ? "CRITICAL SUCCESS" : "CRITICAL FAILURE") : "";
+  const tgt = skill.bonus ? `${base} + ${skill.bonus} (${skill.name}) = ${target}` : `${target}`;
+  const dice = mode ? `${rolls.join(" / ")} -> ${mode === "adv" ? "Advantage, lowest" : "Disadvantage, highest"}: ${r}` : `${r}`;
+  const notes = []; if (!success) notes.push("Gain 1 Stress."); if (crit === "CRITICAL FAILURE") notes.push("Make a Panic Check.");
+  push({ who: c.name, title: `${label} ${kind}`, main: `${r} vs ${target}`, result: success ? "SUCCESS" : "FAILURE", cls: success ? "ok" : "bad", crit,
+    sub: `Target ${tgt} | Rolled ${dice}`, note: notes.join(" "), stress: !success,
+    detail: [`${label} ${kind}`, `Base ${label}: ${base}`, skill.bonus ? `Skill: ${skill.name} +${skill.bonus}` : "Skill: none", `Target: ${target}`,
+      `Dice: ${dice}`, mode ? "Two d100 rolled, best kept" : "One d100 rolled", "Roll under target; 90-99 always fails; doubles are criticals; 00 always crit success, 99 always crit failure."] });
+  render();
+}
+function doPanic(c) {
+  const r = rnd(20) + 1, st = c.stress.current, fail = r <= st;
+  push({ who: c.name, title: "Panic Check", main: `${r} vs Stress ${st}`, result: fail ? "PANIC" : "HOLDS", cls: fail ? "bad" : "ok", crit: "",
+    sub: fail ? "Roll on the Panic Table." : "Roll greater than current Stress to hold.", note: "", detail: ["Panic Check (d20)", `Rolled ${r}, current Stress ${st}`, "Fail if roll <= Stress."] });
+  render();
+}
+function doDamage(c, e) {
+  const d = damage(e.damage);
+  push({ who: c.name, title: `${e.name} damage`, main: `${d.total} DMG`, result: "", cls: "", crit: "", sub: `${e.damage}: dice ${d.dice.join(", ")}${e.wound ? " | Wound: " + e.wound : ""}`, note: "", detail: [`${e.name}`, `Expression: ${e.damage}`, `Dice: ${d.dice.join(", ")}`, `Total: ${d.total}`] });
+  render();
+}
+
+// ---------- UI ----------
+function card(e) {
+  return h("div", {}, h("div", {}, h("b", {}, `${e.title}: ${e.main} `), h("span", { className: e.cls }, e.result)),
+    e.crit ? h("div", { className: "warn" }, e.crit) : "", h("div", { className: "muted" }, e.sub), e.note ? h("div", { className: "muted" }, e.note) : "");
+}
+async function adj(c, group, key, d, lo, hi) {
+  c[group][key] = Math.max(lo, Math.min(hi, (c[group][key] || 0) + d)); await save(); render();
+}
+function vital(label, big, sub, btns, hot) {
+  return h("div", { className: "vit" + (hot ? " hot" : "") }, h("small", {}, label), h("b", {}, big), h("div", { className: "muted" }, sub), h("div", { className: "bt" }, ...btns));
+}
+function render() {
+  const ids = Object.keys(chars), w = $("who");
+  w.replaceChildren(...(ids.length ? ids.map((id) => h("option", { value: id, selected: id === current }, chars[id].name || "Unnamed")) : [h("option", {}, "No characters yet")]));
+  $("tabs").replaceChildren(h("button", { className: tab === "sheet" ? "on" : "", onclick: () => { tab = "sheet"; render(); } }, "Sheet"),
+    h("button", { className: tab === "log" ? "on" : "", onclick: () => { tab = "log"; unread = 0; render(); } }, "Log" + (unread ? ` (${unread})` : "")));
+  const c = chars[current] || chars[ids[0]], s = $("sheet");
+  if (tab === "log") {
+    const chat = h("div", { id: "chat" }, ...(entries.length ? entries.map((e) => h("div", { className: "msg" }, h("div", { className: "hd" }, h("span", {}, e.who), h("span", {}, fmtTime(e.time))), card(e))) : [h("p", { className: "muted" }, "No rolls yet.")]));
+    s.replaceChildren(h("div", { className: "row" }, h("button", { onclick: () => { entries.length = 0; localStorage.setItem(NS + "/log", "[]"); last = null; render(); } }, "Clear log")), chat);
+    chat.scrollTop = chat.scrollHeight; return;
+  }
+  if (!c) { s.replaceChildren(h("p", { className: "muted" }, "Import a character JSON exported from the Mothership character creator.")); return; }
+  current = ids.find((id) => chars[id] === c);
+  c.health ||= { current: 0, max: 0 }; c.wounds ||= { current: 0, max: 2 }; c.stress ||= { current: 2, minimum: 2, maximum: 20 };
+  const stat = (label, val, kind) => h("button", { className: "stat", onclick: () => doCheck(c, label, val, kind) }, h("b", {}, String(val)), h("small", {}, label));
+  const cap = (k) => k[0].toUpperCase() + k.slice(1);
+  const sk = h("select", { onchange: (e) => { const x = (c.skills || [])[+e.target.value - 1]; skill = x ? { name: x.name, bonus: x.bonus } : { name: "", bonus: 0 }; } },
+    h("option", { value: 0 }, "No skill"), ...(c.skills || []).map((x, i) => h("option", { value: i + 1, selected: x.name === skill.name }, `${x.name} (+${x.bonus})`)));
+  const md = (v, t) => h("button", { onclick: () => { mode = mode === v ? null : v; render(); }, style: mode === v ? "background:#065f46" : "" }, t);
+  const btn = (t, f) => h("button", { onclick: f }, t);
+  const wp = (c.equipment || []).filter((e) => e.damage && e.type !== "Armor"), gear = (c.equipment || []).filter((e) => e.consumable || e.qty > 1);
+  const qty = (e) => h("span", {}, btn("-", () => chg(e, -1)), " " + e.qty + " ", btn("+", () => chg(e, 1)));
+  const st = c.stress, mx = st.maximum || 20;
+  const notes = h("textarea", { placeholder: "Describe wounds, e.g. broken rib (Gunshot), Bleeding +1", value: c.woundNotes || "", maxLength: 400, onchange: async (e) => { c.woundNotes = e.target.value; await save(); } });
+  s.replaceChildren(
+    h("div", { className: "muted" }, `${c.class} | AP ${c.armorPoints} | ${c.credits}cr`),
+    h("div", { className: "grid three", style: "margin-top:8px" },
+      vital("Health", `${c.health.current} / ${c.health.max}`, c.health.current === 0 ? "0: gain a Wound, reset Health" : " ", [btn("-5", () => adj(c, "health", "current", -5, 0, c.health.max)), btn("-1", () => adj(c, "health", "current", -1, 0, c.health.max)), btn("+1", () => adj(c, "health", "current", 1, 0, c.health.max))], c.health.current === 0),
+      vital("Wounds", `${c.wounds.current} / ${c.wounds.max}`, c.wounds.current >= c.wounds.max ? "Make a Death Save" : " ", [btn("-", () => adj(c, "wounds", "current", -1, 0, c.wounds.max)), btn("+", () => adj(c, "wounds", "current", 1, 0, c.wounds.max))], c.wounds.current >= c.wounds.max),
+      vital("Stress", String(st.current), `min ${st.minimum} / max ${mx}`, [btn("-", () => adj(c, "stress", "current", -1, st.minimum, mx)), btn("+", () => adj(c, "stress", "current", 1, st.minimum, mx))], st.current >= mx)),
+    h("h2", {}, "Wound notes"), notes,
+    h("h2", {}, "Stats"), h("div", { className: "grid" }, ...["strength", "speed", "intellect", "combat"].map((k) => stat(cap(k), c.stats[k], "check"))),
+    h("h2", {}, "Saves"), h("div", { className: "grid three" }, ...["sanity", "fear", "body"].map((k) => stat(cap(k), c.saves[k], "save"))),
+    h("div", { className: "row", style: "margin-top:8px" }, sk, md("adv", "Advantage [+]"), md("dis", "Disadvantage [-]"), btn("Panic Check", () => doPanic(c))),
+    h("div", { id: "result" }, ...(last ? [card(last), last.stress ? btn("Add 1 Stress", () => adj(c, "stress", "current", 1, st.minimum, mx)) : ""] : ["Click a stat or save to roll."])),
+    h("h2", {}, "Weapons"),
+    ...wp.map((e) => h("div", { className: "item" }, h("span", {}, `${e.name} `, h("span", { className: "muted" }, `${e.damage}${e.antiArmor ? " AA" : ""} ${e.range || ""} ${e.wound || ""}${e.shots != null ? " | " + e.shots + " shots" : ""}`)), btn("Damage", () => doDamage(c, e)))),
+    h("h2", {}, "Consumables"), ...gear.map((e) => h("div", { className: "item" }, h("span", {}, e.name), qty(e))));
+}
+async function chg(e, d) { e.qty = Math.max(0, (e.qty || 0) + d); await save(); render(); }
+
+// ---------- import / remove ----------
+$("imp").onclick = () => $("file").click();
+$("file").onchange = async (ev) => {
+  const f = ev.target.files[0]; ev.target.value = ""; if (!f) return;
+  let d; try { d = JSON.parse(await f.text()); } catch { return alert("That file is not valid JSON."); }
+  if (d.format !== "character-v1" || !/^mothership/.test(d.system || "") || !d.character) return alert("Not a Mothership character-v1 file.");
+  const { backstory, ...c } = d.character; // backstory stays in the PDF; keeps room storage small
+  const id = (c.name || "char").toLowerCase().replace(/\W+/g, "-");
+  chars[id] = c; current = id; localStorage.setItem(NS + "/current", id);
+  if (await save()) render();
+};
+$("del").onclick = async () => { if (!chars[current] || !confirm("Remove " + chars[current].name + "?")) return; delete chars[current]; current = null; await save(); render(); };
+$("who").onchange = (e) => { current = e.target.value; localStorage.setItem(NS + "/current", current); render(); };
+store.watch(async () => { chars = await store.get(); render(); });
+render();
+</script></body></html>
