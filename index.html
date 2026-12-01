@@ -27,7 +27,7 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000;
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.2.1";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
@@ -48,7 +48,7 @@ if (OBR) {
     watch: (f) => OBR.room.onMetadataChange(f),
   };
 } else {
-  $("banner").textContent = "Standalone preview (not inside Owlbear Rodeo): data is saved in this browser only.";
+  $("banner").textContent = "Standalone preview (not inside Owlbear Rodeo): data is saved in this browser only. (v" + VERSION + ")";
   const rd = () => JSON.parse(localStorage.getItem(KEY) || "{}");
   store = {
     raw: async () => { const o = rd(), m = {}; for (const id in o) m[CK + id] = o[id]; return m; },
@@ -76,7 +76,7 @@ const visible = () => Object.keys(chars).filter((id) => me.role === "GM" || char
 async function meter() {
   if (!OBR) return;
   const kb = (JSON.stringify(await store.raw()).length / 1000).toFixed(1);
-  $("banner").textContent = `${me.role === "GM" ? "GM" : "Player"}${me.name ? " " + me.name : ""} | room storage ${kb} of about 15 kB (shared with other extensions)`;
+  $("banner").textContent = `v${VERSION} | ${me.role === "GM" ? "GM" : "Player"}${me.name ? " " + me.name : ""} | room storage ${kb} of about 15 kB (shared with other extensions)`;
 }
 async function save() { // saves the character that is currently shown
   const id = current, c = chars[id]; if (!c) return false;
@@ -165,7 +165,8 @@ function render() {
   const st = c.stress, mx = st.maximum || 20;
   const notes = h("textarea", { placeholder: "Describe wounds, e.g. broken rib (Gunshot), Bleeding +1", value: c.woundNotes || "", maxLength: 400, onchange: async (e) => { c.woundNotes = e.target.value; await save(); } });
   s.replaceChildren(
-    h("div", { className: "muted" }, `${c.class} | AP ${c.armorPoints} | ${c.credits}cr`),
+    h("div", { className: "muted" }, c.class || ""),
+    h("div", { className: "grid", style: "grid-template-columns:repeat(2,1fr);margin-top:6px" }, vital("Armor Points", String(c.armorPoints ?? 0), " ", []), vital("Credits", String(c.credits ?? 0), " ", [])),
     h("div", { className: "grid three", style: "margin-top:8px" },
       vital("Health", `${c.health.current} / ${c.health.max}`, c.health.current === 0 ? "0: gain a Wound, reset Health" : " ", [btn("-5", () => adj(c, "health", "current", -5, 0, c.health.max)), btn("-1", () => adj(c, "health", "current", -1, 0, c.health.max)), btn("+1", () => adj(c, "health", "current", 1, 0, c.health.max))], c.health.current === 0),
       vital("Wounds", `${c.wounds.current} / ${c.wounds.max}`, c.wounds.current >= c.wounds.max ? "Make a Death Save" : " ", [btn("-", () => adj(c, "wounds", "current", -1, 0, c.wounds.max)), btn("+", () => adj(c, "wounds", "current", 1, 0, c.wounds.max))], c.wounds.current >= c.wounds.max),
