@@ -37,16 +37,53 @@ try {
   OBR = (await import("https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3/+esm")).default;
   if (!OBR.isAvailable) OBR = null; else await new Promise((r) => OBR.onReady(r));
 } catch (e) { OBR = null; }
+const CK = NS + "/char/"; // one metadata key per character, so players never overwrite each other
+let me = { id: "local", role: "GM", name: "" };
 if (OBR) {
-  store = { get: async () => (await OBR.room.getMetadata())[KEY] || {}, set: (v) => OBR.room.setMetadata({ [KEY]: v }), watch: (f) => OBR.room.onMetadataChange(f) };
+  me = { id: OBR.player.id, role: await OBR.player.getRole(), name: await OBR.player.getName() };
+  store = {
+    raw: () => OBR.room.getMetadata(),
+    put: (id, c) => OBR.room.setMetadata({ [CK + id]: c }),
+    del: (id) => OBR.room.setMetadata({ [CK + id]: undefined }),
+    watch: (f) => OBR.room.onMetadataChange(f),
+  };
 } else {
   $("banner").textContent = "Standalone preview (not inside Owlbear Rodeo): data is saved in this browser only.";
-  store = { get: async () => JSON.parse(localStorage.getItem(KEY) || "{}"), set: async (v) => localStorage.setItem(KEY, JSON.stringify(v)), watch: () => {} };
+  const rd = () => JSON.parse(localStorage.getItem(KEY) || "{}");
+  store = {
+    raw: async () => { const o = rd(), m = {}; for (const id in o) m[CK + id] = o[id]; return m; },
+    put: async (id, c) => { const o = rd(); o[id] = c; localStorage.setItem(KEY, JSON.stringify(o)); },
+    del: async (id) => { const o = rd(); delete o[id]; localStorage.setItem(KEY, JSON.stringify(o)); },
+    watch: () => {},
+  };
 }
-let chars = await store.get(), current = localStorage.getItem(NS + "/current");
-async function save() {
-  if (JSON.stringify(chars).length > LIMIT) { alert("Room storage is nearly full (16 kB limit). Remove a character first."); chars = await store.get(); return false; }
-  await store.set(chars); return true;
+async function load() {
+  const m = await store.raw(), all = {};
+  for (const k in m) if (k.startsWith(CK)) all[k.slice(CK.length)] = m[k];
+  if (m[KEY]) for (const id in m[KEY]) if (!all[id]) all[id] = m[KEY][id]; // v0.1 sheets: no owner, GM only
+  return all;
+}
+async function migrate() { // GM moves v0.1 sheets (one shared key) to one key per character
+  if (!OBR || me.role !== "GM") return;
+  const m = await store.raw(), old = m[KEY]; if (!old) return;
+  const u = { [KEY]: undefined };
+  for (const id in old) if (!m[CK + id]) u[CK + id] = old[id];
+  await OBR.room.setMetadata(u);
+}
+await migrate();
+let chars = await load(), current = localStorage.getItem(NS + "/current");
+const visible = () => Object.keys(chars).filter((id) => me.role === "GM" || chars[id].owner === me.id);
+async function meter() {
+  if (!OBR) return;
+  const kb = (JSON.stringify(await store.raw()).length / 1000).toFixed(1);
+  $("banner").textContent = `${me.role === "GM" ? "GM" : "Player"}${me.name ? " " + me.name : ""} | room storage ${kb} of about 15 kB (shared with other extensions)`;
+}
+async function save() { // saves the character that is currently shown
+  const id = current, c = chars[id]; if (!c) return false;
+  const m = await store.raw(), old = m[CK + id];
+  const size = JSON.stringify(m).length - (old ? JSON.stringify(old).length : 0) + JSON.stringify(c).length + CK.length + id.length + 6;
+  if (size > LIMIT) { alert("Room storage is nearly full (16 kB limit shared by all extensions). Remove a character first."); chars = await load(); return false; }
+  await store.put(id, c); meter(); return true;
 }
 
 // ---------- dice (Mothership 1e rules) ----------
@@ -104,11 +141,11 @@ function vital(label, big, sub, btns, hot) {
   return h("div", { className: "vit" + (hot ? " hot" : "") }, h("small", {}, label), h("b", {}, big), h("div", { className: "muted" }, sub), h("div", { className: "bt" }, ...btns));
 }
 function render() {
-  const ids = Object.keys(chars), w = $("who");
-  w.replaceChildren(...(ids.length ? ids.map((id) => h("option", { value: id, selected: id === current }, chars[id].name || "Unnamed")) : [h("option", {}, "No characters yet")]));
+  const ids = visible(), w = $("who");
+  w.replaceChildren(...(ids.length ? ids.map((id) => h("option", { value: id, selected: id === current }, (chars[id].name || "Unnamed") + (me.role === "GM" && chars[id].ownerName ? " - " + chars[id].ownerName : ""))) : [h("option", {}, "No characters yet")]));
   $("tabs").replaceChildren(h("button", { className: tab === "sheet" ? "on" : "", onclick: () => { tab = "sheet"; render(); } }, "Sheet"),
     h("button", { className: tab === "log" ? "on" : "", onclick: () => { tab = "log"; unread = 0; render(); } }, "Log" + (unread ? ` (${unread})` : "")));
-  const c = chars[current] || chars[ids[0]], s = $("sheet");
+  const c = ids.includes(current) ? chars[current] : chars[ids[0]], s = $("sheet");
   if (tab === "log") {
     const chat = h("div", { id: "chat" }, ...(entries.length ? entries.map((e) => h("div", { className: "msg" }, h("div", { className: "hd" }, h("span", {}, e.who), h("span", {}, fmtTime(e.time))), card(e))) : [h("p", { className: "muted" }, "No rolls yet.")]));
     s.replaceChildren(h("div", { className: "row" }, h("button", { onclick: () => { entries.length = 0; localStorage.setItem(NS + "/log", "[]"); last = null; render(); } }, "Clear log")), chat);
@@ -151,12 +188,14 @@ $("file").onchange = async (ev) => {
   let d; try { d = JSON.parse(await f.text()); } catch { return alert("That file is not valid JSON."); }
   if (d.format !== "character-v1" || !/^mothership/.test(d.system || "") || !d.character) return alert("Not a Mothership character-v1 file.");
   const { backstory, ...c } = d.character; // backstory stays in the PDF; keeps room storage small
-  const id = (c.name || "char").toLowerCase().replace(/\W+/g, "-");
+  const id = (c.name || "char").toLowerCase().replace(/\W+/g, "-") + "-" + String(me.id).replace(/\W/g, "").slice(0, 6);
+  if (chars[id] && !confirm("You already have " + c.name + ". Replace it with this file? Current HP, Stress and notes will be overwritten.")) return;
+  c.owner = me.id; c.ownerName = me.name;
   chars[id] = c; current = id; localStorage.setItem(NS + "/current", id);
   if (await save()) render();
 };
-$("del").onclick = async () => { if (!chars[current] || !confirm("Remove " + chars[current].name + "?")) return; delete chars[current]; current = null; await save(); render(); };
+$("del").onclick = async () => { if (!visible().includes(current) || !confirm("Remove " + chars[current].name + "?")) return; const id = current; delete chars[id]; current = null; await store.del(id); meter(); render(); };
 $("who").onchange = (e) => { current = e.target.value; localStorage.setItem(NS + "/current", current); render(); };
-store.watch(async () => { chars = await store.get(); render(); });
-render();
+store.watch(async () => { chars = await load(); render(); meter(); });
+render(); meter();
 </script></body></html>
