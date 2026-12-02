@@ -31,7 +31,7 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.6";
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.6.1";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
@@ -215,6 +215,12 @@ function doPanic(c) {
   });
 }
 function doDamage(c, e) {
+  const flat = /^\d+$/.exec(String(e.damage).trim()); // flat damage such as the Foam Gun's 1 DMG: nothing to roll
+  if (flat) {
+    push({ who: c.name, title: `${e.name} damage`, main: `${flat[0]} DMG`, result: "", cls: "", crit: "", sub: `Flat damage, no roll${e.wound ? " | Wound: " + e.wound : ""}`, note: "",
+      detail: [`${e.name}`, `Damage: ${flat[0]} (fixed)`] });
+    return render();
+  }
   return runRoll([{ n: e.damage, label: `${e.name} dmg` }], (x, late) => {
     push({ who: c.name, title: `${e.name} damage`, main: `${x.totals[0]} DMG`, result: "", cls: "", crit: "", sub: `${e.damage}: ${x.summary}${e.wound ? " | Wound: " + e.wound : ""} | ${x.via}${late ? " | late result" : ""}`, note: "",
       detail: [`${e.name}`, `Expression: ${e.damage}`, `Rolled: ${x.summary}`, `Total: ${x.totals[0]}`, `Rolled with: ${x.via}`] });
