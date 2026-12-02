@@ -31,14 +31,14 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.6.1";
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.6.2";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
 // ---------- storage: Owlbear Rodeo room metadata, or localStorage when opened standalone ----------
 let OBR = null, store;
 try {
-  OBR = (await import("https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3/+esm")).default;
+  OBR = (await import("https://cdn.jsdelivr.net/npm/@owlbear-rodeo/sdk@3.1.0/+esm")).default;
   if (!OBR.isAvailable) OBR = null; else await new Promise((r) => OBR.onReady(r));
 } catch (e) { OBR = null; }
 const CK = NS + "/char/"; // one metadata key per character, so players never overwrite each other
@@ -326,7 +326,7 @@ function render() {
     h("option", { value: 0 }, "No skill"), ...(c.skills || []).map((x, i) => h("option", { value: i + 1, selected: x.name === skill.name }, `${x.name} (+${x.bonus})`)));
   const md = (v, t) => h("button", { onclick: () => { mode = mode === v ? null : v; render(); }, style: mode === v ? "background:#065f46" : "" }, t);
   const btn = (t, f) => h("button", { onclick: f }, t);
-  const wp = (c.equipment || []).filter((e) => e.type !== "Armor" && (e.damage || e.ammo)), gear = (c.equipment || []).filter((e) => e.consumable || e.qty > 1);
+  const wp = (c.equipment || []).filter((e) => e.type !== "Armor" && (e.type === "Weapon" || e.damage || e.ammo)), gear = (c.equipment || []).filter((e) => e.consumable || e.qty > 1);
   const qty = (e) => h("span", {}, btn("-", () => chg(e, -1)), " " + e.qty + " ", btn("+", () => chg(e, 1)));
   const st = c.stress, mx = st.maximum || 20;
   const rollerSel = h("select", { onchange: (e) => { roller = e.target.value; localStorage.setItem(NS + "/roller", roller); render(); } },
