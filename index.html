@@ -20,14 +20,15 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 #result{background:#0b1220;border:1px solid #374151;border-radius:6px;padding:8px;min-height:50px;margin:8px 0;font-size:14px}
 #chat{max-height:calc(100vh - 120px);overflow:auto;display:flex;flex-direction:column;gap:6px}
 .msg{background:#1f2937;border-radius:10px;padding:7px 10px}.msg .hd{font-size:10px;color:#9ca3af;margin-bottom:2px;display:flex;justify-content:space-between}
+.vit input.cr{width:100%;font:inherit;font-size:26px;font-weight:700;line-height:1.2;text-align:center;background:transparent;color:#e5e7eb;border:1px solid transparent;border-radius:6px;padding:0;margin:0;cursor:text}.vit input.cr:focus{outline:none;border-color:#059669;background:#111827}
 </style></head><body>
-<div class="row"><select id="who" style="flex:1"></select><button id="imp">Import JSON</button><button id="del" title="Remove this character">Remove</button>
+<div class="row"><select id="who" style="flex:1"></select><button id="imp">Import JSON</button><button id="exp" title="Download this character as a JSON file">Export JSON</button><button id="del" title="Remove this character">Remove</button>
 <input id="file" type="file" accept=".json,application/json" hidden></div>
 <div id="tabs" class="row"></div>
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.2.1";
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.3";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
@@ -129,6 +130,73 @@ function doDamage(c, e) {
   render();
 }
 
+// ---------- credits (cr, kcr = 1 000, mcr = 1 000 000, bcr = 1 000 000 000) ----------
+const MAXCR = 999999999999;
+const grp = (n) => String(n).replace(/\B(?=(\d{3})+(?!\d))/g, "\u202f");
+function fmtCr(v) {
+  v = Math.max(0, Math.round(+v || 0));
+  const U = [[1e3, "kcr"], [1e6, "mcr"], [1e9, "bcr"]];
+  let i = v >= 1e9 ? 2 : v >= 1e6 ? 1 : v >= 1e3 ? 0 : -1;
+  if (i < 0) return { big: v + " cr", exact: "\u00a0" };
+  let x = +(v / U[i][0]).toFixed(2);
+  if (x >= 1000 && i < 2) { i++; x = +(v / U[i][0]).toFixed(2); }
+  return { big: x + " " + U[i][1], exact: grp(v) + " cr" };
+}
+// Accepts 250, 2.5k, 3m, 1,5m, 1.2b, 1.000.000, 140cr; a leading + or - adds or subtracts. Returns null if unreadable.
+function parseCr(txt, cur) {
+  let t = String(txt).toLowerCase().replace(/[\s\u202f\u00a0]+/g, "").replace(/cr$/, ""), sign = 0;
+  if (t[0] === "+" || t[0] === "-") { sign = t[0] === "-" ? -1 : 1; t = t.slice(1); }
+  const m = /^([\d.,]+)([kmb])?$/.exec(t); if (!m) return null;
+  let num = m[1], v;
+  if (!m[2] && /^\d{1,3}([.,]\d{3})+$/.test(num)) v = +num.replace(/[.,]/g, "");
+  else { num = num.replace(",", "."); if ((num.match(/\./g) || []).length > 1) return null; v = parseFloat(num); }
+  if (isNaN(v)) return null;
+  v = Math.round(v * ({ k: 1e3, m: 1e6, b: 1e9 }[m[2]] || 1));
+  return Math.max(0, Math.min(MAXCR, sign ? cur + sign * v : v));
+}
+function creditsBox(c) {
+  const f = fmtCr(c.credits), sub = h("div", { className: "muted" }, f.exact);
+  let cancel = false;
+  const inp = h("input", { type: "text", className: "cr", value: f.big, title: "Type 250, 2.5k, 3m or 1.2b to set the amount. Start with + or - to add or subtract (+500, -2k).",
+    onfocus: (e) => { e.target.dataset.fresh = "1"; e.target.value = String(Math.max(0, Math.round(+(chars[current] || {}).credits || 0))); e.target.select(); sub.textContent = "Type 2.5k, 3m, 1.2b, or +500 / -2k"; },
+    onmouseup: (e) => { if (e.target.dataset.fresh) { e.preventDefault(); delete e.target.dataset.fresh; } },
+    onkeydown: (e) => { if (e.key === "Enter") e.target.blur(); else if (e.key === "Escape") { cancel = true; e.target.blur(); } },
+    onblur: async (e) => {
+      const cc = chars[current], txt = e.target.value;
+      if (!cancel && cc) {
+        const v = parseCr(txt, +cc.credits || 0);
+        if (v === null) alert("Could not read that amount. Try 250, 2.5k, 3m or 1.2b.");
+        else if (v !== cc.credits) { cc.credits = v; await save(); }
+      }
+      cancel = false; render();
+    } });
+  return h("div", { className: "vit" }, h("small", {}, "Credits"), inp, sub);
+}
+
+// ---------- export (same character-v1 format the creator writes) ----------
+function exportData() {
+  const c = chars[current]; if (!c || !visible().includes(current)) return null;
+  const bs = localStorage.getItem(NS + "/bs/" + current), ch = {};
+  for (const [k, v] of Object.entries(c)) {
+    if (["owner", "ownerName", "_sys", "_schema"].includes(k)) continue;
+    ch[k] = v; if (k === "playerName" && bs !== null) ch.backstory = bs;
+  }
+  if (bs !== null && !("backstory" in ch)) ch.backstory = bs;
+  const sys = c._sys || "mothership-1e";
+  const out = { format: "character-v1", schemaVersion: c._schema || "1.1.0", system: sys, exportedAt: new Date().toISOString(), character: ch };
+  const slug = (c.name || "").toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "") || "character";
+  return { text: JSON.stringify(out, null, 2), file: slug + "_" + sys.replace(/\W/g, "") + ".json", noBackstory: bs === null };
+}
+function downloadText(name, text) {
+  const a = h("a", { href: URL.createObjectURL(new Blob([text], { type: "application/json" })), download: name });
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+async function copyJson() {
+  const x = exportData(); if (!x) return alert("Select a character first.");
+  try { await navigator.clipboard.writeText(x.text); alert("JSON copied to the clipboard."); }
+  catch { prompt("Copy this JSON (Ctrl+C) and paste it into a .json file:", x.text); }
+}
+
 // ---------- UI ----------
 function card(e) {
   return h("div", {}, h("div", {}, h("b", {}, `${e.title}: ${e.main} `), h("span", { className: e.cls }, e.result)),
@@ -163,10 +231,10 @@ function render() {
   const wp = (c.equipment || []).filter((e) => e.damage && e.type !== "Armor"), gear = (c.equipment || []).filter((e) => e.consumable || e.qty > 1);
   const qty = (e) => h("span", {}, btn("-", () => chg(e, -1)), " " + e.qty + " ", btn("+", () => chg(e, 1)));
   const st = c.stress, mx = st.maximum || 20;
-  const notes = h("textarea", { placeholder: "Describe wounds, e.g. broken rib (Gunshot), Bleeding +1", value: c.woundNotes || "", maxLength: 400, onchange: async (e) => { c.woundNotes = e.target.value; await save(); } });
+  const notes = h("textarea", { placeholder: "Describe wounds, e.g. broken rib (Gunshot), Bleeding +1", value: c.woundNotes || "", maxLength: 400, onchange: async (e) => { const cc = chars[current]; if (!cc) return; cc.woundNotes = e.target.value; await save(); } });
   s.replaceChildren(
     h("div", { className: "muted" }, c.class || ""),
-    h("div", { className: "grid", style: "grid-template-columns:repeat(2,1fr);margin-top:6px" }, vital("Armor Points", String(c.armorPoints ?? 0), " ", []), vital("Credits", String(c.credits ?? 0), " ", [])),
+    h("div", { className: "grid", style: "grid-template-columns:repeat(2,1fr);margin-top:6px" }, vital("Armor Points", String(c.armorPoints ?? 0), " ", []), creditsBox(c)),
     h("div", { className: "grid three", style: "margin-top:8px" },
       vital("Health", `${c.health.current} / ${c.health.max}`, c.health.current === 0 ? "0: gain a Wound, reset Health" : " ", [btn("-5", () => adj(c, "health", "current", -5, 0, c.health.max)), btn("-1", () => adj(c, "health", "current", -1, 0, c.health.max)), btn("+1", () => adj(c, "health", "current", 1, 0, c.health.max))], c.health.current === 0),
       vital("Wounds", `${c.wounds.current} / ${c.wounds.max}`, c.wounds.current >= c.wounds.max ? "Make a Death Save" : " ", [btn("-", () => adj(c, "wounds", "current", -1, 0, c.wounds.max)), btn("+", () => adj(c, "wounds", "current", 1, 0, c.wounds.max))], c.wounds.current >= c.wounds.max),
@@ -178,7 +246,8 @@ function render() {
     h("div", { id: "result" }, ...(last ? [card(last), last.stress ? btn("Add 1 Stress", () => adj(c, "stress", "current", 1, st.minimum, mx)) : ""] : ["Click a stat or save to roll."])),
     h("h2", {}, "Weapons"),
     ...wp.map((e) => h("div", { className: "item" }, h("span", {}, `${e.name} `, h("span", { className: "muted" }, `${e.damage}${e.antiArmor ? " AA" : ""} ${e.range || ""} ${e.wound || ""}${e.shots != null ? " | " + e.shots + " shots" : ""}`)), btn("Damage", () => doDamage(c, e)))),
-    h("h2", {}, "Consumables"), ...gear.map((e) => h("div", { className: "item" }, h("span", {}, e.name), qty(e))));
+    h("h2", {}, "Consumables"), ...gear.map((e) => h("div", { className: "item" }, h("span", {}, e.name), qty(e))),
+    h("h2", {}, "Backup"), h("div", { className: "row" }, btn("Copy JSON", copyJson), h("span", { className: "muted" }, "Same data as Export JSON, in case downloads are blocked here.")));
 }
 async function chg(e, d) { e.qty = Math.max(0, (e.qty || 0) + d); await save(); render(); }
 
@@ -191,12 +260,19 @@ $("file").onchange = async (ev) => {
   const { backstory, ...c } = d.character; // backstory stays in the PDF; keeps room storage small
   const id = (c.name || "char").toLowerCase().replace(/\W+/g, "-") + "-" + String(me.id).replace(/\W/g, "").slice(0, 6);
   if (chars[id] && !confirm("You already have " + c.name + ". Replace it with this file? Current HP, Stress and notes will be overwritten.")) return;
-  c.owner = me.id; c.ownerName = me.name;
+  c.owner = me.id; c.ownerName = me.name; c._sys = d.system; c._schema = d.schemaVersion;
   chars[id] = c; current = id; localStorage.setItem(NS + "/current", id);
-  if (await save()) render();
+  if (await save()) { localStorage.setItem(NS + "/bs/" + id, backstory || ""); render(); }
 };
-$("del").onclick = async () => { if (!visible().includes(current) || !confirm("Remove " + chars[current].name + "?")) return; const id = current; delete chars[id]; current = null; await store.del(id); meter(); render(); };
+$("del").onclick = async () => { if (!visible().includes(current) || !confirm("Remove " + chars[current].name + "?")) return; const id = current; delete chars[id]; current = null; await store.del(id); localStorage.removeItem(NS + "/bs/" + id); meter(); render(); };
+$("exp").onclick = () => { const x = exportData(); if (!x) return alert("Select a character first."); downloadText(x.file, x.text); if (x.noBackstory) alert("Backstory is not kept in the room, so this file has none. Keep your original file, or export from the browser where you imported it, so the backstory is not lost."); };
 $("who").onchange = (e) => { current = e.target.value; localStorage.setItem(NS + "/current", current); render(); };
-store.watch(async () => { chars = await load(); render(); meter(); });
+store.watch(async () => {
+  const fresh = await load(), snap = (m, ids) => JSON.stringify(ids.map((id) => m[id]));
+  const before = visible(), after = Object.keys(fresh).filter((id) => me.role === "GM" || fresh[id].owner === me.id);
+  if (before.join() !== after.join() || snap(chars, before) !== snap(fresh, after)) { chars = fresh; render(); }
+  meter();
+});
 render(); meter();
 </script></body></html>
+
