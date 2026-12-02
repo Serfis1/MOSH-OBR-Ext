@@ -28,7 +28,7 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.3";
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.4";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
@@ -96,7 +96,8 @@ function damage(expr) {
 }
 
 // ---------- state ----------
-let mode = null, skill = { name: "", bonus: 0 }, tab = "sheet", unread = 0, last = null;
+let mode = null, skill = { name: "", bonus: 0 }, tab = "sheet", unread = 0, last = null, busy = false;
+let roller = localStorage.getItem(NS + "/roller") || "auto", target = localStorage.getItem(NS + "/target") || "everyone";
 const entries = JSON.parse(localStorage.getItem(NS + "/log") || "[]");
 function push(e) {
   e.time = Date.now(); last = e; entries.push(e); if (entries.length > 50) entries.shift();
@@ -104,31 +105,89 @@ function push(e) {
 }
 const fmtTime = (t) => new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 
-function doCheck(c, label, base, kind) {
-  const target = base + skill.bonus, rolls = [rnd(100)]; if (mode) rolls.push(rnd(100));
-  const r = mode === "adv" ? Math.min(...rolls) : mode === "dis" ? Math.max(...rolls) : rolls[0];
-  const success = r === 0 || (r < target && r < 90), dbl = r % 11 === 0;
-  const crit = dbl ? (success ? "CRITICAL SUCCESS" : "CRITICAL FAILURE") : "";
-  const tgt = skill.bonus ? `${base} + ${skill.bonus} (${skill.name}) = ${target}` : `${target}`;
-  const dice = mode ? `${rolls.join(" / ")} -> ${mode === "adv" ? "Advantage, lowest" : "Disadvantage, highest"}: ${r}` : `${r}`;
-  const notes = []; if (!success) notes.push("Gain 1 Stress."); if (crit === "CRITICAL FAILURE") notes.push("Make a Panic Check.");
-  push({ who: c.name, title: `${label} ${kind}`, main: `${r} vs ${target}`, result: success ? "SUCCESS" : "FAILURE", cls: success ? "ok" : "bad", crit,
-    sub: `Target ${tgt} | Rolled ${dice}`, note: notes.join(" "), stress: !success,
-    detail: [`${label} ${kind}`, `Base ${label}: ${base}`, skill.bonus ? `Skill: ${skill.name} +${skill.bonus}` : "Skill: none", `Target: ${target}`,
-      `Dice: ${dice}`, mode ? "Two d100 rolled, best kept" : "One d100 rolled", "Roll under target; 90-99 always fails; doubles are criticals; 00 always crit success, 99 always crit failure."] });
-  render();
+// ---------- Dice+ bridge (official broadcast protocol: dice-plus/isReady, dice-plus/roll-request, {source}/roll-result) ----------
+const SRC = NS, DP_TIMEOUT = +(new URLSearchParams(location.search).get("dptimeout")) || 30000;
+const pending = new Map();
+let dpReady = null; // null = not checked yet, true / false after a check
+const clean = (t) => String(t || "").replace(/[+\-*\/,(){}#<>=!:]/g, " ").replace(/\s+/g, " ").trim().slice(0, 70); // Dice+ labels cannot contain operators
+if (OBR && OBR.broadcast) {
+  const settle = (ev, ok) => { const m = ev && ev.data, p = m && pending.get(m.rollId); if (!p) return; pending.delete(m.rollId); clearTimeout(p.timer); ok ? p.resolve(m.result) : p.reject(new Error("Dice+ could not roll this (" + (m.error || "unknown error") + ")")); };
+  OBR.broadcast.onMessage(SRC + "/roll-result", (ev) => settle(ev, true));
+  OBR.broadcast.onMessage(SRC + "/roll-error", (ev) => settle(ev, false));
 }
-function doPanic(c) {
-  const r = rnd(20) + 1, st = c.stress.current, fail = r <= st;
-  push({ who: c.name, title: "Panic Check", main: `${r} vs Stress ${st}`, result: fail ? "PANIC" : "HOLDS", cls: fail ? "bad" : "ok", crit: "",
-    sub: fail ? "Roll on the Panic Table." : "Roll greater than current Stress to hold.", note: "", detail: ["Panic Check (d20)", `Rolled ${r}, current Stress ${st}`, "Fail if roll <= Stress."] });
-  render();
+function dicePlusReady() {
+  if (!OBR || !OBR.broadcast) return Promise.resolve(false);
+  if (dpReady === true) return Promise.resolve(true);
+  const requestId = crypto.randomUUID();
+  return new Promise((resolve) => {
+    let off = () => {};
+    const timer = setTimeout(() => { off(); dpReady = false; resolve(false); }, 1000);
+    off = OBR.broadcast.onMessage("dice-plus/isReady", (ev) => { const d = ev.data; if (d && d.ready && d.requestId === requestId) { clearTimeout(timer); off(); dpReady = true; resolve(true); } });
+    OBR.broadcast.sendMessage("dice-plus/isReady", { requestId, timestamp: Date.now() }, { destination: "ALL" }).catch(() => {});
+  });
 }
-function doDamage(c, e) {
-  const d = damage(e.damage);
-  push({ who: c.name, title: `${e.name} damage`, main: `${d.total} DMG`, result: "", cls: "", crit: "", sub: `${e.damage}: dice ${d.dice.join(", ")}${e.wound ? " | Wound: " + e.wound : ""}`, note: "", detail: [`${e.name}`, `Expression: ${e.damage}`, `Dice: ${d.dice.join(", ")}`, `Total: ${d.total}`] });
-  render();
+async function viaDicePlus(notation, label) {
+  const rollId = "roll_" + Date.now() + "_" + Math.random().toString(36).slice(2, 9);
+  const done = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { pending.delete(rollId); dpReady = false; reject(new Error("Dice+ did not answer in time")); }, DP_TIMEOUT);
+    pending.set(rollId, { resolve, reject, timer });
+  });
+  try {
+    await OBR.broadcast.sendMessage("dice-plus/roll-request", { rollId, playerId: me.id, playerName: me.name || "Player", rollTarget: target, diceNotation: notation + (label ? " #" + clean(label) : ""), showResults: true, timestamp: Date.now(), source: SRC }, { destination: "ALL" });
+  } catch (e) { const p = pending.get(rollId); if (p) { clearTimeout(p.timer); pending.delete(rollId); } throw e; }
+  return done;
 }
+// One roll of d100 (0-99 after mapping), d20 or a damage expression. Dice+ when available, built-in dice otherwise.
+async function rollOne(notation, label) {
+  if (OBR && roller !== "builtin" && (await dicePlusReady())) {
+    const r = await viaDicePlus(notation, label);
+    return { total: r.totalValue, summary: String(r.rollSummary || r.totalValue), via: "Dice+" };
+  }
+  if (notation === "d100") { const v = rnd(100); return { total: v, summary: String(v), via: "built-in" }; }
+  if (notation === "d20") { const v = rnd(20) + 1; return { total: v, summary: String(v), via: "built-in" }; }
+  const d = damage(notation); if (!d) throw new Error("Cannot read the roll " + notation);
+  return { total: d.total, summary: d.dice.join(", "), via: "built-in" };
+}
+const failed = (e) => ({ title: "Roll not completed", main: "no result", result: "", cls: "bad", crit: "", sub: (e && e.message ? e.message : String(e)) + ". Try again, or set Dice to Built-in.", note: "" });
+
+async function doCheck(c, label, base, kind) {
+  if (busy) return; busy = true; last = null; render();
+  try {
+    const tgtN = base + skill.bonus, n = mode ? 2 : 1;
+    const lbl = `${clean(c.name)} ${label} ${kind} vs ${tgtN}${mode ? (mode === "adv" ? " advantage" : " disadvantage") : ""}`;
+    const rs = await Promise.all(Array.from({ length: n }, () => rollOne("d100", lbl)));
+    const rolls = rs.map((x) => ((x.total % 100) + 100) % 100), via = rs[0].via; // Dice+ may report 100 for "00"; Mothership reads it as 0
+    const r = mode === "adv" ? Math.min(...rolls) : mode === "dis" ? Math.max(...rolls) : rolls[0];
+    const success = r === 0 || (r < tgtN && r < 90), dbl = r % 11 === 0;
+    const crit = dbl ? (success ? "CRITICAL SUCCESS" : "CRITICAL FAILURE") : "";
+    const tgt = skill.bonus ? `${base} + ${skill.bonus} (${skill.name}) = ${tgtN}` : `${tgtN}`;
+    const dice = mode ? `${rolls.join(" / ")} -> ${mode === "adv" ? "Advantage, lowest" : "Disadvantage, highest"}: ${r}` : `${r}`;
+    const notes = []; if (!success) notes.push("Gain 1 Stress."); if (crit === "CRITICAL FAILURE") notes.push("Make a Panic Check.");
+    push({ who: c.name, title: `${label} ${kind}`, main: `${r} vs ${tgtN}`, result: success ? "SUCCESS" : "FAILURE", cls: success ? "ok" : "bad", crit,
+      sub: `Target ${tgt} | Rolled ${dice} | ${via}`, note: notes.join(" "), stress: !success,
+      detail: [`${label} ${kind}`, `Base ${label}: ${base}`, skill.bonus ? `Skill: ${skill.name} +${skill.bonus}` : "Skill: none", `Target: ${tgtN}`,
+        `Dice: ${dice}`, `Rolled with: ${via}`, "Roll under target; 90-99 always fails; doubles are criticals; 00 always crit success, 99 always crit failure."] });
+  } catch (err) { last = failed(err); }
+  busy = false; render();
+}
+async function doPanic(c) {
+  if (busy) return; busy = true; last = null; render();
+  try {
+    const st = c.stress.current, x = await rollOne("d20", `${clean(c.name)} Panic Check vs Stress ${st}`), r = x.total, fail = r <= st;
+    push({ who: c.name, title: "Panic Check", main: `${r} vs Stress ${st}`, result: fail ? "PANIC" : "HOLDS", cls: fail ? "bad" : "ok", crit: "",
+      sub: (fail ? "Roll on the Panic Table." : "Roll greater than current Stress to hold.") + ` | ${x.via}`, note: "", detail: ["Panic Check (d20)", `Rolled ${r}, current Stress ${st}`, "Fail if roll <= Stress.", `Rolled with: ${x.via}`] });
+  } catch (err) { last = failed(err); }
+  busy = false; render();
+}
+async function doDamage(c, e) {
+  if (busy) return; busy = true; last = null; render();
+  try {
+    const x = await rollOne(e.damage, `${clean(c.name)} ${clean(e.name)} damage`);
+    push({ who: c.name, title: `${e.name} damage`, main: `${x.total} DMG`, result: "", cls: "", crit: "", sub: `${e.damage}: ${x.summary}${e.wound ? " | Wound: " + e.wound : ""} | ${x.via}`, note: "", detail: [`${e.name}`, `Expression: ${e.damage}`, `Rolled: ${x.summary}`, `Total: ${x.total}`, `Rolled with: ${x.via}`] });
+  } catch (err) { last = failed(err); }
+  busy = false; render();
+}
+if (OBR) dicePlusReady().then(() => render());
 
 // ---------- credits (cr, kcr = 1 000, mcr = 1 000 000, bcr = 1 000 000 000) ----------
 const MAXCR = 999999999999;
@@ -231,6 +290,11 @@ function render() {
   const wp = (c.equipment || []).filter((e) => e.damage && e.type !== "Armor"), gear = (c.equipment || []).filter((e) => e.consumable || e.qty > 1);
   const qty = (e) => h("span", {}, btn("-", () => chg(e, -1)), " " + e.qty + " ", btn("+", () => chg(e, 1)));
   const st = c.stress, mx = st.maximum || 20;
+  const rollerSel = h("select", { onchange: (e) => { roller = e.target.value; localStorage.setItem(NS + "/roller", roller); render(); } },
+    h("option", { value: "auto", selected: roller === "auto" }, "Dice+ (auto)"), h("option", { value: "builtin", selected: roller === "builtin" }, "Built-in"));
+  const targetSel = h("select", { onchange: (e) => { target = e.target.value; localStorage.setItem(NS + "/target", target); render(); } },
+    ...[["everyone", "Everyone"], ["dm", "GM and me"], ["gm_only", "GM only"], ["self", "Only me"]].map(([v, t]) => h("option", { value: v, selected: target === v }, t)));
+  const dpStatus = !OBR ? "standalone: built-in dice" : roller === "builtin" ? "built-in dice (local only)" : dpReady === true ? "Dice+ detected" : dpReady === false ? "Dice+ not found: built-in dice" : "looking for Dice+...";
   const notes = h("textarea", { placeholder: "Describe wounds, e.g. broken rib (Gunshot), Bleeding +1", value: c.woundNotes || "", maxLength: 400, onchange: async (e) => { const cc = chars[current]; if (!cc) return; cc.woundNotes = e.target.value; await save(); } });
   s.replaceChildren(
     h("div", { className: "muted" }, c.class || ""),
@@ -243,7 +307,8 @@ function render() {
     h("h2", {}, "Stats"), h("div", { className: "grid" }, ...["strength", "speed", "intellect", "combat"].map((k) => stat(cap(k), c.stats[k], "check"))),
     h("h2", {}, "Saves"), h("div", { className: "grid three" }, ...["sanity", "fear", "body"].map((k) => stat(cap(k), c.saves[k], "save"))),
     h("div", { className: "row", style: "margin-top:8px" }, sk, md("adv", "Advantage [+]"), md("dis", "Disadvantage [-]"), btn("Panic Check", () => doPanic(c))),
-    h("div", { id: "result" }, ...(last ? [card(last), last.stress ? btn("Add 1 Stress", () => adj(c, "stress", "current", 1, st.minimum, mx)) : ""] : ["Click a stat or save to roll."])),
+    h("div", { className: "row" }, h("span", { className: "muted" }, "Dice:"), rollerSel, h("span", { className: "muted" }, "Seen by:"), targetSel, h("span", { className: dpReady ? "ok" : "muted" }, dpStatus)),
+    h("div", { id: "result" }, ...(busy ? ["Rolling... waiting for the dice."] : last ? [card(last), last.stress ? btn("Add 1 Stress", () => adj(c, "stress", "current", 1, st.minimum, mx)) : ""] : ["Click a stat or save to roll."])),
     h("h2", {}, "Weapons"),
     ...wp.map((e) => h("div", { className: "item" }, h("span", {}, `${e.name} `, h("span", { className: "muted" }, `${e.damage}${e.antiArmor ? " AA" : ""} ${e.range || ""} ${e.wound || ""}${e.shots != null ? " | " + e.shots + " shots" : ""}`)), btn("Damage", () => doDamage(c, e)))),
     h("h2", {}, "Consumables"), ...gear.map((e) => h("div", { className: "item" }, h("span", {}, e.name), qty(e))),
@@ -275,4 +340,5 @@ store.watch(async () => {
 });
 render(); meter();
 </script></body></html>
+
 
