@@ -21,7 +21,7 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 #chat{max-height:calc(100vh - 120px);overflow:auto;display:flex;flex-direction:column;gap:6px}
 .msg{background:#1f2937;border-radius:10px;padding:7px 10px}.msg .hd{font-size:10px;color:#9ca3af;margin-bottom:2px;display:flex;justify-content:space-between}
 .vit input.cr{width:100%;font:inherit;font-size:26px;font-weight:700;line-height:1.2;text-align:center;background:transparent;color:#e5e7eb;border:1px solid transparent;border-radius:6px;padding:0;margin:0;cursor:text}.vit input.cr:focus{outline:none;border-color:#059669;background:#111827}
-.amm{flex:0 0 100%;display:flex;gap:6px;align-items:center;padding:2px 0 4px}
+.amm{flex:0 0 100%;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:2px 0 4px}
 .amm input{width:56px;text-align:center;font:inherit;font-weight:700;color:#e5e7eb;background:#0b1220;border:1px solid #374151;border-radius:6px;padding:5px 4px;cursor:text}
 .amm input:focus{outline:none;border-color:#059669}.amm button{padding:5px 12px;font-weight:700}
 </style></head><body>
@@ -31,7 +31,7 @@ h2{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:#9ca3af;ma
 <div id="banner" class="muted"></div>
 <div id="sheet"></div>
 <script type="module">
-const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.6.2";
+const NS = "com.mothership-sheets", KEY = NS + "/characters", LIMIT = 15000, VERSION = "0.7.0";
 const $ = (id) => document.getElementById(id);
 function h(tag, props = {}, ...kids) { const e = document.createElement(tag); Object.assign(e, props); kids.flat().forEach((k) => e.append(k)); return e; }
 
@@ -353,26 +353,43 @@ function render() {
     h("h2", {}, "Consumables"), ...gear.map((e) => h("div", { className: "item" }, h("span", {}, e.name), qty(e))),
     h("h2", {}, "Backup"), h("div", { className: "row" }, btn("Copy JSON", copyJson), h("span", { className: "muted" }, "Same data as Export JSON, in case downloads are blocked here.")));
 }
-// ---------- ammo (writes equipment[i].ammo.n, which the creator imports as it is) ----------
-const AMMO_MAX = 999;
-const ammoItem = (ei) => { const cc = chars[current]; return cc && visible().includes(current) ? (cc.equipment || [])[ei] : null; }; // looked up when clicked, so a live update never leaves a stale object
-async function setAmmo(ei, v) {
-  const it = ammoItem(ei); if (!it || !it.ammo) return render();
-  const n = Math.round(+v); if (v === "" || isNaN(n)) return render(); // unreadable: put the old number back
-  it.ammo.n = Math.max(0, Math.min(AMMO_MAX, n)); await save(); render();
+// ---------- ammo: shots in the weapon (n), its maximum (the table's shots) and spare reloads; writes equipment[i].ammo = {n, unit, reloads} ----------
+const ammoUnit = (u) => ({ round: "rounds", shot: "shots", charge: "charges", mag: "mags" }[String(u || "shots").toLowerCase().replace(/s$/, "")] || "shots");
+// Ammo as shots in the weapon + spare reloads. Reads the old form {n, unit} (loadout text such as "3 mags" or "12 rounds") and the new form {n, unit, reloads}.
+function ammoNorm(e) {
+  const a = e.ammo; if (!a) return null;
+  const sh = parseInt(e.shots, 10), max = isNaN(sh) || sh < 1 ? null : sh, n = Math.max(0, Math.round(+a.n) || 0), u = ammoUnit(a.unit), shown = u === "mags" ? "shots" : u;
+  if (a.reloads != null) return { n, reloads: Math.max(0, Math.round(+a.reloads) || 0), unit: shown, max };
+  if (!max) return { n, reloads: 0, unit: shown, max };
+  if (u === "mags") return { n: n > 0 ? max : 0, reloads: Math.max(0, n - 1), unit: "shots", max }; // N mags in total: one loaded, the rest spare
+  const cur = Math.min(n, max); return { n: cur, reloads: Math.floor((n - cur) / max), unit: u, max }; // e.g. 12 rounds in a 6-shot gun: 6 loaded + 1 reload
 }
-async function chgAmmo(ei, d) { const it = ammoItem(ei); if (it && it.ammo) await setAmmo(ei, (+it.ammo.n || 0) + d); }
-async function startAmmo(ei) { // for weapons the creator gave no ammo count (for example bought in the shop): start from one full load
+const AMMO_MAX = 999, RELOAD_MAX = 99;
+const ammoItem = (ei) => { const cc = chars[current]; return cc && visible().includes(current) ? (cc.equipment || [])[ei] : null; }; // looked up when clicked, so a live update never leaves a stale object
+const wholeNum = (v) => (v === "" || isNaN(Math.round(+v)) ? null : Math.round(+v));
+async function setAmmo(ei, patch) { // patch: {n?, reloads?}; null means unreadable input, so the old number comes back
+  const it = ammoItem(ei); if (!it || !it.ammo) return render();
+  if ((patch.n === null) || (patch.reloads === null)) return render();
+  const a = ammoNorm(it), n = patch.n ?? a.n, r = patch.reloads ?? a.reloads;
+  it.ammo = { n: Math.max(0, Math.min(a.max || AMMO_MAX, n)), unit: a.unit, reloads: Math.max(0, Math.min(RELOAD_MAX, r)) };
+  await save(); render();
+}
+async function reloadAmmo(ei) { const it = ammoItem(ei), a = it && it.ammo ? ammoNorm(it) : null; if (a && a.max && a.reloads > 0 && a.n < a.max) await setAmmo(ei, { n: a.max, reloads: a.reloads - 1 }); }
+async function startAmmo(ei) { // for weapons the creator gave no ammo count (for example bought in the shop): start with one full load and no reloads
   const it = ammoItem(ei); if (!it || it.ammo || it.shots == null) return;
-  it.ammo = { n: it.shots, unit: "shots" }; await save(); render();
+  it.ammo = { n: it.shots, unit: "shots", reloads: 0 }; await save(); render();
 }
 function ammoRow(c, e, btn) {
-  const ei = (c.equipment || []).indexOf(e);
-  if (e.ammo) {
-    const n = Math.max(0, Math.round(+e.ammo.n) || 0), unit = e.ammo.unit || "shots";
-    const inp = h("input", { type: "number", min: 0, max: AMMO_MAX, step: 1, value: String(n), title: "Type the number left and press Enter",
-      onfocus: (ev) => ev.target.select(), onkeydown: (ev) => { if (ev.key === "Enter") ev.target.blur(); }, onchange: (ev) => setAmmo(ei, ev.target.value) });
-    return h("div", { className: "amm" }, h("span", { className: "muted" }, "Ammo"), btn("-", () => chgAmmo(ei, -1)), inp, btn("+", () => chgAmmo(ei, 1)), h("span", { className: "muted" }, unit), n === 0 ? h("span", { className: "bad" }, "Empty") : "");
+  const ei = (c.equipment || []).indexOf(e), a = ammoNorm(e);
+  const numIn = (val, max, onv) => h("input", { type: "number", min: 0, max, step: 1, value: String(val), title: "Type the number and press Enter",
+    onfocus: (ev) => ev.target.select(), onkeydown: (ev) => { if (ev.key === "Enter") ev.target.blur(); }, onchange: (ev) => onv(wholeNum(ev.target.value)) });
+  if (a) {
+    const reload = btn("Reload", () => reloadAmmo(ei)); reload.disabled = !(a.max && a.reloads > 0 && a.n < a.max);
+    return h("div", { className: "amm" },
+      h("span", { className: "muted" }, a.unit.charAt(0).toUpperCase() + a.unit.slice(1)), btn("-", () => setAmmo(ei, { n: a.n - 1 })), numIn(a.n, a.max || AMMO_MAX, (v) => setAmmo(ei, { n: v })), btn("+", () => setAmmo(ei, { n: a.n + 1 })),
+      a.max ? h("span", { className: "muted" }, "/ " + a.max) : "",
+      h("span", { className: "muted", style: "margin-left:8px" }, "Reloads"), btn("-", () => setAmmo(ei, { reloads: a.reloads - 1 })), numIn(a.reloads, RELOAD_MAX, (v) => setAmmo(ei, { reloads: v })), btn("+", () => setAmmo(ei, { reloads: a.reloads + 1 })),
+      reload, a.n === 0 ? h("span", { className: "bad" }, "Empty") : "");
   }
   if (e.shots != null) return h("div", { className: "amm" }, h("span", { className: "muted" }, "Ammo not tracked"), btn("Track ammo", () => startAmmo(ei)));
   return "";
